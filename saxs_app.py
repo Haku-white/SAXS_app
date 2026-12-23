@@ -6,6 +6,7 @@ import plotly.graph_objects as go
 from scipy.signal import find_peaks, savgol_filter
 import re
 import pickle
+from safe_pickle import safe_loads
 from style_presets import init_default, render_preset_ui
 
 # -------------------------
@@ -231,7 +232,7 @@ def main():
 
     if project_file is not None:
         try:
-            project_data = pickle.loads(project_file.getvalue())
+            project_data = safe_loads(project_file.getvalue())
             data_dict = project_data.get('data_dict', {})
             loaded_state = project_data.get('session_state', {})
 
@@ -259,6 +260,8 @@ def main():
                 display_name = f"{display_name}_{n}"
             current_wv = wavelength if 'wavelength' in locals() else 0.15418
             df = load_data(f, q_unit_input, current_wv)
+            if df is None:
+                st.warning(f"{original_name}: 数値データ (1列目 q、2列目 強度) が見つからなかったため読み込みませんでした。区切り文字 (タブ・空白・カンマ) やファイルの中身をご確認ください。")
             if df is not None:
                 data_dict[display_name] = {
                     'df': df,
@@ -415,7 +418,15 @@ def main():
         title_y = "<b><i>I</i> / a.u.</b>"
         show_tk_y = not is_log_y
 
-        x_domain_log = [np.log10(max(1e-5, ui_q_min)), np.log10(max(1e-4, ui_q_max))] if is_log_x else [ui_q_min, ui_q_max]
+        if is_log_x and ui_q_min <= 0:
+            # 両対数では q=0 を表示できないため、データ中の最小の正の q から描画する
+            # (以前は 1e-5 から描画され、グラフの左側が大きく空いていた)
+            _pos_q = [item['df'].loc[item['df']['q_nm'] > 0, 'q_nm'].min() for item in data_dict.values()]
+            _pos_q = [v for v in _pos_q if pd.notna(v)]
+            log_q_min = min(_pos_q) if _pos_q else 1e-3
+        else:
+            log_q_min = ui_q_min
+        x_domain_log = [np.log10(max(1e-5, log_q_min)), np.log10(max(1e-4, ui_q_max))] if is_log_x else [ui_q_min, ui_q_max]
 
         # --- 第二のループ：Blank減算、全体範囲での規格化などを計算し保存 ---
         processed_data = {}
@@ -616,8 +627,8 @@ def main():
                     fig.update_layout(yaxis_type="log")
                 elif plot_type == "Log-log (両対数)":
                     fig.update_layout(xaxis_type="log", yaxis_type="log")
-                    if ui_q_min > 0 and ui_q_max > ui_q_min:
-                        t_vals_x, t_text_x = get_log_ticks(ui_q_min, ui_q_max)
+                    if log_q_min > 0 and ui_q_max > log_q_min:
+                        t_vals_x, t_text_x = get_log_ticks(log_q_min, ui_q_max)
 
                 layout_update = dict(
                     plot_bgcolor='white', paper_bgcolor='rgba(0,0,0,0)',
@@ -749,6 +760,12 @@ def main():
                 if df_vis.empty:
                     df_vis = df_full # fallback
 
+                if df_full.empty:
+                    with plot_container:
+                        st.warning(f"{analysis_file}: 表示できるデータがありません。「データの実体を削除」の値やBlank減算の設定をご確認ください。")
+                    analysis_file = None
+
+            if analysis_file:
                 with controls_container:
                     st.subheader("表示設定")
                     init_default(f"t2_color_{analysis_file}", "#000000")
@@ -957,6 +974,22 @@ def main():
                                 '近い理論比': res_df['Closest']
                             }).set_index('No.')
                             st.markdown(res_df_fmt.to_markdown())
+                            # Excelで文字化けしないよう BOM付きUTF-8 で書き出す
+                            csv_df = pd.DataFrame({
+                                'No.': res_df['ピーク番号'],
+                                'q [nm^-1]': res_df['q'].round(5),
+                                'd [nm]': res_df['d_spacing'].round(5),
+                                'ratio q/q1': res_df['Ratio'].round(4),
+                                'closest theoretical ratio': res_df['Closest'],
+                            })
+                            st.download_button(
+                                "📥 ピーク表をCSVで保存",
+                                data=csv_df.to_csv(index=False).encode("utf-8-sig"),
+                                file_name=f"saxs_peaks_{analysis_file}.csv",
+                                mime="text/csv",
+                                use_container_width=True,
+                                key=f"dl_peaks_{analysis_file}",
+                            )
 
                         with col_tbl2:
                             if expected_morph != "指定なし":
@@ -1044,8 +1077,8 @@ def main():
                         fig_peak.update_layout(yaxis_type="log")
                     elif plot_type == "Log-log (両対数)":
                         fig_peak.update_layout(xaxis_type="log", yaxis_type="log")
-                        if ui_q_min > 0 and ui_q_max > ui_q_min:
-                            t_vals_x, t_text_x = get_log_ticks(ui_q_min, ui_q_max)
+                        if log_q_min > 0 and ui_q_max > log_q_min:
+                            t_vals_x, t_text_x = get_log_ticks(log_q_min, ui_q_max)
 
                     layout_update_pk = dict(
                         plot_bgcolor='white', paper_bgcolor='rgba(0,0,0,0)',
